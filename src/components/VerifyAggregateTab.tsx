@@ -1,37 +1,42 @@
 import React, { useState } from 'react';
-import { KabaadaiCollection, KabaadaiUser } from '../types';
+import { KabaadaiCollection, KabaadaiUser, KabaadaiBatch, WasteType } from '../types';
 import { RivetedBinIcon } from './RivetedBinIcon';
 import { 
-  CheckCircle, 
-  AlertTriangle, 
+  Check, 
+  X, 
   Clock, 
   MapPin, 
-  Search, 
   Database,
-  Filter, 
   Package,
   Info,
   Layers,
-  ArrowUpRight
+  ArrowUpRight,
+  TrendingUp,
+  Scale,
+  FileSpreadsheet,
+  AlertTriangle,
+  FolderPlus
 } from 'lucide-react';
 
 interface VerifyAggregateTabProps {
   currentUser: KabaadaiUser;
   collections: KabaadaiCollection[];
-  onUpdateCollectionStatus: (id: string, status: 'verified' | 'flagged', aiNotes?: string, paid?: boolean) => void;
-  onCompileBatch: (collectionIds: string[]) => void;
+  batches: KabaadaiBatch[];
+  onUpdateCollectionStatus: (id: string, status: 'verified' | 'flagged' | 'rejected', aiNotes?: string, paid?: boolean) => void;
+  onCompileBatch: (aggregatorId: string, collectionIds: string[], wasteType: WasteType, totalWeightKg: number) => void;
 }
 
 export const VerifyAggregateTab: React.FC<VerifyAggregateTabProps> = ({
   currentUser,
   collections,
+  batches,
   onUpdateCollectionStatus,
   onCompileBatch
 }) => {
   // Lock screen if not an Aggregator
   if (currentUser.role !== 'Aggregator') {
     return (
-      <div className="w-full max-w-2xl mx-auto bg-charcoal-800 border-2 border-charcoal-700 rounded-3xl p-8 md:p-12 text-center relative overflow-hidden shadow-xl">
+      <div className="w-full max-w-2xl mx-auto bg-charcoal-800 border-2 border-charcoal-700 rounded-3xl p-8 md:p-12 text-center relative overflow-hidden shadow-xl" id="lock-verify-tab">
         <div className="absolute top-0 right-0 p-4">
           <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-rust-950 border border-rust-500/30 text-rust-500 text-xs font-bold rounded-full uppercase tracking-wider font-mono">
             ACCESS RESTRICTED
@@ -52,30 +57,65 @@ export const VerifyAggregateTab: React.FC<VerifyAggregateTabProps> = ({
     );
   }
 
-  // Filters state
-  const [pincodeQuery, setPincodeQuery] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [wasteFilter, setWasteFilter] = useState<string>('all');
+  // Local state for active rejection dialogs/choices
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  
+  // Selection state for creating batches, grouped by wasteType
   const [selectedForBatch, setSelectedForBatch] = useState<string[]>([]);
   const [batchSuccess, setBatchSuccess] = useState<boolean>(false);
+  const [latestBatchId, setLatestBatchId] = useState<string>('');
 
-  // Filter collections
-  const filtered = collections.filter(col => {
-    const matchesPin = pincodeQuery ? col.pincode.includes(pincodeQuery) : true;
-    const matchesStatus = statusFilter === 'all' ? true : col.status === statusFilter;
-    const matchesWaste = wasteFilter === 'all' ? true : col.wasteType === wasteFilter;
-    return matchesPin && matchesStatus && matchesWaste;
-  });
+  // 1. Filter pending entries from kabaadai_collections matching aggregator's own pincode
+  const pendingCollections = collections.filter(
+    col => col.status === 'pending' && col.pincode === currentUser.pincode
+  );
 
-  // Capacity calculations
-  const verifiedCapacityUsed = collections
-    .filter(c => c.status === 'verified')
+  // Group pending collections by waste type
+  const wasteTypes: WasteType[] = ['Plastic', 'Paper', 'Metal', 'E-waste', 'Mixed'];
+  
+  // 2. Filter verified unbatched entries matching aggregator's pincode
+  const verifiedUnbatchedCollections = collections.filter(
+    col => col.status === 'verified' && !col.batchId && col.pincode === currentUser.pincode
+  );
+
+  // Capacity metrics
+  const hubPincode = currentUser.pincode;
+  const totalVerifiedInHub = collections
+    .filter(c => c.status === 'verified' && c.pincode === hubPincode)
     .reduce((acc, curr) => acc + curr.weightKg, 0);
 
-  const totalCapacity = currentUser.roleData.dailyCapacity || 2000;
-  const capacityPercent = Math.min(100, Math.round((verifiedCapacityUsed / totalCapacity) * 100));
+  const totalCapacity = currentUser.roleData.dailyCapacity || 2500;
+  const capacityPercent = Math.min(100, Math.round((totalVerifiedInHub / totalCapacity) * 100));
 
-  const handleToggleSelect = (id: string) => {
+  // Handler for approvals
+  const handleApprove = (id: string) => {
+    onUpdateCollectionStatus(
+      id,
+      'verified',
+      '✅ Scale Approved: Physical weight matched and verified on center scales. Payout released.',
+      true
+    );
+  };
+
+  // Predefined rejection reasons for rapid, low-literacy, tap-based flow
+  const REJECTION_REASONS = [
+    { text: 'Wet / Moisture > 10%', icon: '💧' },
+    { text: 'Contaminants Pile', icon: '🚯' },
+    { text: 'Weight Mismatch', icon: '⚖️' }
+  ];
+
+  const handleReject = (id: string, reason: string) => {
+    onUpdateCollectionStatus(
+      id,
+      'rejected',
+      `❌ Rejected by Aggregator: ${reason}`,
+      false
+    );
+    setRejectingId(null);
+  };
+
+  // Toggle collection selection for batch compiling
+  const handleToggleSelectForBatch = (id: string) => {
     setSelectedForBatch(prev => 
       prev.includes(id) 
         ? prev.filter(x => x !== id) 
@@ -83,28 +123,25 @@ export const VerifyAggregateTab: React.FC<VerifyAggregateTabProps> = ({
     );
   };
 
-  const handleApprove = (id: string) => {
-    onUpdateCollectionStatus(
-      id, 
-      'verified', 
-      '✅ Scale Approved: Physical weight matched and verified on center scales. Payout processed.',
-      true
-    );
-  };
+  // Create batch for a specific waste type
+  const handleCreateBatchForType = (type: WasteType) => {
+    // Gather all selected IDs that match this waste type
+    const eligibleIds = verifiedUnbatchedCollections
+      .filter(col => col.wasteType === type && selectedForBatch.includes(col.id))
+      .map(col => col.id);
 
-  const handleFlag = (id: string) => {
-    onUpdateCollectionStatus(
-      id, 
-      'flagged', 
-      '⚠️ Audit Flagged: Physical weight discrepancy or visual grade check failure at center scale gate.',
-      false
-    );
-  };
+    if (eligibleIds.length === 0) return;
 
-  const handleCreateBatch = () => {
-    if (selectedForBatch.length === 0) return;
-    onCompileBatch(selectedForBatch);
-    setSelectedForBatch([]);
+    const totalWeight = collections
+      .filter(col => eligibleIds.includes(col.id))
+      .reduce((acc, curr) => acc + curr.weightKg, 0);
+
+    onCompileBatch(currentUser.id, eligibleIds, type, totalWeight);
+    
+    // Clear selections for this type
+    setSelectedForBatch(prev => prev.filter(id => !eligibleIds.includes(id)));
+    
+    setLatestBatchId('BATCH-' + Math.floor(Math.random() * 90000 + 10000));
     setBatchSuccess(true);
     setTimeout(() => {
       setBatchSuccess(false);
@@ -112,33 +149,33 @@ export const VerifyAggregateTab: React.FC<VerifyAggregateTabProps> = ({
   };
 
   return (
-    <div className="w-full max-w-5xl mx-auto space-y-8">
+    <div className="w-full max-w-5xl mx-auto space-y-8" id="verify-aggregate-tab-node">
       
-      {/* Aggregator stats dashboard */}
+      {/* 1. HUB STATUS HEADERS */}
       <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
         
         {/* Info panel */}
         <div className="md:col-span-7 bg-charcoal-800 border-2 border-charcoal-700 rounded-3xl p-6 flex flex-col justify-between">
           <div>
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-rust-950 border border-rust-500/30 text-rust-500 text-xs font-bold rounded-full uppercase tracking-wider font-mono mb-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-rust-950 border border-rust-500/30 text-rust-500 text-xs font-bold rounded-full uppercase tracking-wider font-mono mb-2.5">
               HUB CONSOLE
             </span>
             <h2 className="text-2xl font-display font-black text-white uppercase tracking-wide">
               {currentUser.roleData.centerName || 'Eco-Sustain Hub'}
             </h2>
-            <p className="text-xs text-charcoal-400 mt-1 max-w-md">
-              Regional aggregator terminal for checking raw field logs, reconciling container volumes, and compiling audit-ready compliance credits.
+            <p className="text-xs text-charcoal-400 mt-1 max-w-md leading-relaxed">
+              Operator portal for validating raw picker collections, processing micro-payouts, and assembling secure materials compliance batches.
             </p>
           </div>
-          <div className="flex items-center gap-4 mt-6 border-t border-charcoal-700/60 pt-4 text-xs font-mono">
+          <div className="flex items-center gap-4 mt-6 border-t border-charcoal-700/60 pt-4 text-[10px] font-mono">
             <div>
-              <span className="text-charcoal-400 uppercase">Aggregator Pincode:</span>
+              <span className="text-charcoal-400 uppercase">Hub Pincode:</span>
               <span className="text-white font-bold ml-1">{currentUser.pincode}</span>
             </div>
             <div className="text-charcoal-500">•</div>
             <div>
-              <span className="text-charcoal-400 uppercase">Operator Status:</span>
-              <span className="text-emerald-500 font-bold ml-1">ONLINE</span>
+              <span className="text-charcoal-400 uppercase">Status:</span>
+              <span className="text-emerald-500 font-bold ml-1">ACTIVE</span>
             </div>
           </div>
         </div>
@@ -146,8 +183,8 @@ export const VerifyAggregateTab: React.FC<VerifyAggregateTabProps> = ({
         {/* Capacity meter */}
         <div className="md:col-span-5 bg-charcoal-800 border-2 border-charcoal-700 rounded-3xl p-6 space-y-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-rust-500 font-mono uppercase tracking-wider">Storage Capacity Used</span>
-            <span className="text-xs text-white font-mono font-bold">{verifiedCapacityUsed} / {totalCapacity} KG</span>
+            <span className="text-xs font-bold text-rust-500 font-mono uppercase tracking-wider">Processed Today</span>
+            <span className="text-xs text-white font-mono font-bold">{totalVerifiedInHub} / {totalCapacity} KG</span>
           </div>
 
           <div className="w-full h-4 bg-charcoal-900 border border-charcoal-700 rounded-full overflow-hidden p-0.5">
@@ -157,234 +194,291 @@ export const VerifyAggregateTab: React.FC<VerifyAggregateTabProps> = ({
             />
           </div>
 
-          <div className="flex items-center justify-between text-[10px] font-mono text-charcoal-400 uppercase">
+          <div className="flex items-center justify-between text-[9px] font-mono text-charcoal-400 uppercase">
             <span>0 KG</span>
-            <span>{capacityPercent}% storage filled</span>
-            <span>{totalCapacity} KG Limit</span>
+            <span>{capacityPercent}% capacity filled</span>
+            <span>{totalCapacity} KG Target</span>
           </div>
         </div>
 
       </div>
 
-      {/* Main filter + verification interface */}
-      <div className="bg-charcoal-800 border-2 border-charcoal-700 rounded-3xl p-6 shadow-xl space-y-6">
-        
-        {/* Controls Bar */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-charcoal-700/60 pb-5">
-          <h3 className="font-display font-extrabold text-white uppercase tracking-wider text-base flex items-center gap-2">
-            <Layers className="w-5 h-5 text-rust-500" />
-            Field Receipt Verifications
-          </h3>
-
-          <div className="flex flex-wrap gap-2.5">
-            
-            {/* Pincode Search */}
-            <div className="relative">
-              <Search className="w-4 h-4 text-charcoal-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input 
-                type="text"
-                value={pincodeQuery}
-                onChange={(e) => setPincodeQuery(e.target.value.replace(/\D/g, ''))}
-                placeholder="Filter by pincode..."
-                className="bg-charcoal-900 border border-charcoal-700 text-xs text-white rounded-xl py-2 pl-9 pr-4 focus:outline-none focus:border-rust-500 w-44 font-mono"
-              />
-            </div>
-
-            {/* Status Selector */}
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="bg-charcoal-900 border border-charcoal-700 text-xs text-charcoal-200 rounded-xl py-2 px-3 focus:outline-none focus:border-rust-500 font-mono"
-            >
-              <option value="all">ALL STATUSES</option>
-              <option value="pending">PENDING</option>
-              <option value="verified">VERIFIED</option>
-              <option value="flagged">FLAGGED</option>
-            </select>
-
-            {/* Waste Selector */}
-            <select
-              value={wasteFilter}
-              onChange={(e) => setWasteFilter(e.target.value)}
-              className="bg-charcoal-900 border border-charcoal-700 text-xs text-charcoal-200 rounded-xl py-2 px-3 focus:outline-none focus:border-rust-500 font-mono"
-            >
-              <option value="all">ALL MATERIAL</option>
-              <option value="Plastic">PLASTIC</option>
-              <option value="Paper">PAPER</option>
-              <option value="Metal">METAL</option>
-              <option value="E-waste">E-WASTE</option>
-              <option value="Mixed">MIXED</option>
-            </select>
-
+      {/* SUCCESS NOTIFICATION */}
+      {batchSuccess && (
+        <div className="bg-emerald-950/40 border-2 border-emerald-500/40 text-emerald-400 p-5 rounded-2xl text-xs flex items-center gap-3 animate-pulse">
+          <Check className="w-6 h-6 text-emerald-500 shrink-0" />
+          <div>
+            <p className="font-bold uppercase tracking-wider">Circular Materials Batch Released!</p>
+            <p className="mt-0.5 text-charcoal-300">Verified inventory has been compiled into a secure compliance asset ready for Brands to acquire.</p>
           </div>
         </div>
+      )}
 
-        {/* Batch compilation status */}
-        {batchSuccess && (
-          <div className="bg-emerald-950/40 border border-emerald-500/40 text-emerald-400 p-4 rounded-2xl text-xs flex items-center gap-3 animate-pulse">
-            <CheckCircle className="w-5 h-5 text-emerald-500 shrink-0" />
-            <div>
-              <p className="font-bold uppercase tracking-wider">EPR Compliance Batch Released!</p>
-              <p className="mt-0.5 text-charcoal-300">Selected logs bundled. These are now available as auditable EPR credits for Brands.</p>
-            </div>
+      {/* 2. PENDING COLLECTIONS GROUPED BY WASTE TYPE */}
+      <div className="bg-charcoal-800 border-2 border-charcoal-700 rounded-3xl p-6 space-y-6">
+        <div className="border-b border-charcoal-700/60 pb-4 flex items-center justify-between">
+          <div>
+            <h3 className="font-display font-extrabold text-white uppercase tracking-wider text-base flex items-center gap-2">
+              <Layers className="w-5 h-5 text-rust-500" />
+              Incoming Field Submissions
+            </h3>
+            <p className="text-xs text-charcoal-400 mt-0.5">Approve or Reject pending logs from pickers in pincode <strong>{currentUser.pincode}</strong>.</p>
           </div>
-        )}
+          <span className="bg-charcoal-900 border border-charcoal-700 text-charcoal-300 px-3 py-1 rounded-xl text-xs font-mono font-bold">
+            {pendingCollections.length} Awaiting
+          </span>
+        </div>
 
-        {/* Selected counts panel */}
-        {selectedForBatch.length > 0 && (
-          <div className="bg-charcoal-900 border-2 border-rust-500/30 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 bg-rust-950 border border-rust-500/30 text-rust-500 rounded-xl">
-                <Package className="w-5 h-5 shrink-0" />
-              </div>
-              <div>
-                <p className="text-xs font-bold text-white uppercase tracking-wider">EPR Aggregate Bundle Prepared</p>
-                <p className="text-[10px] text-charcoal-400 font-mono mt-0.5">
-                  {selectedForBatch.length} verified logs selected for digital circular audit batch. Total: {
-                    collections
-                      .filter(c => selectedForBatch.includes(c.id))
-                      .reduce((acc, curr) => acc + curr.weightKg, 0)
-                  } KG.
-                </p>
-              </div>
+        {pendingCollections.length === 0 ? (
+          <div className="text-center py-12 space-y-3">
+            <div className="w-12 h-12 bg-charcoal-900 border border-charcoal-700 rounded-xl flex items-center justify-center mx-auto text-charcoal-500">
+              <Scale className="w-6 h-6" />
             </div>
-            <button
-              onClick={handleCreateBatch}
-              className="bg-rust-500 hover:bg-rust-400 text-white font-extrabold font-display uppercase tracking-wider text-xs px-5 py-2.5 rounded-xl transition-all cursor-pointer inline-flex items-center gap-1.5 self-start sm:self-center"
-            >
-              Compile & Release EPR Batch
-              <ArrowUpRight className="w-4 h-4" />
-            </button>
-          </div>
-        )}
-
-        {/* Collections list Table/Grid */}
-        {filtered.length === 0 ? (
-          <div className="text-center py-16 space-y-3">
-            <div className="w-14 h-14 bg-charcoal-900 border border-charcoal-700 rounded-2xl flex items-center justify-center mx-auto text-charcoal-500">
-              <Database className="w-7 h-7" />
-            </div>
-            <p className="text-xs font-mono text-charcoal-400 uppercase">No filed log collections match your filters.</p>
+            <p className="text-xs font-mono text-charcoal-400 uppercase">All regional collections verified. Excellent work!</p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            {filtered.map(log => {
-              const isSelected = selectedForBatch.includes(log.id);
-              const isEligibleForBatch = log.status === 'verified' && !log.batchId;
-              
+          <div className="space-y-8">
+            {wasteTypes.map(type => {
+              const pendingOfType = pendingCollections.filter(c => c.wasteType === type);
+              if (pendingOfType.length === 0) return null;
+
               return (
-                <div 
-                  key={log.id}
-                  className={`bg-charcoal-900 border-2 rounded-2xl p-4.5 space-y-4 transition-all relative overflow-hidden ${
-                    isSelected 
-                      ? 'border-rust-500 bg-rust-950/10' 
-                      : log.status === 'flagged'
-                        ? 'border-rose-950 hover:border-rose-500/20'
-                        : log.status === 'verified'
-                          ? 'border-emerald-950 hover:border-emerald-500/20'
-                          : 'border-charcoal-700/80 hover:border-charcoal-600'
-                  }`}
-                >
-                  {/* Selective Checkbox overlay for batching */}
-                  {isEligibleForBatch && (
-                    <button 
-                      onClick={() => handleToggleSelect(log.id)}
-                      className="absolute top-3.5 right-3.5 p-1 bg-charcoal-800 border border-charcoal-600 hover:border-rust-500 rounded-lg text-[9px] font-mono font-bold uppercase transition-all text-charcoal-300 cursor-pointer"
-                    >
-                      {isSelected ? '✓ SELECTED' : '+ ADD TO BATCH'}
-                    </button>
-                  )}
-
-                  {log.batchId && (
-                    <span className="absolute top-3.5 right-3.5 px-2 py-0.5 bg-rust-950 border border-rust-500/20 text-rust-500 text-[8px] font-mono rounded font-bold uppercase">
-                      Batched: {log.batchId}
-                    </span>
-                  )}
-
-                  {/* Photo + Detail box */}
-                  <div className="flex gap-3 items-start">
-                    <img 
-                      src={log.photoDataUrl} 
-                      alt="Compliance pile" 
-                      className="w-16 h-16 object-cover rounded-xl border border-charcoal-700 shrink-0 bg-charcoal-800" 
-                    />
-                    <div className="min-w-0 flex-grow">
-                      <div className="flex items-center gap-2">
-                        <span className="font-display font-black text-sm text-white uppercase">{log.wasteType} Collection</span>
-                      </div>
-                      
-                      <div className="flex items-center gap-1.5 text-xs text-charcoal-300 font-mono mt-1 font-bold">
-                        <span>{log.weightKg} KG</span>
-                        <span className="text-charcoal-500">•</span>
-                        <span>payout: ₹{log.payoutAmount.toFixed(2)}</span>
-                      </div>
-
-                      <p className="text-[10px] text-charcoal-400 mt-1.5 italic truncate">"{log.note}"</p>
-                    </div>
+                <div key={type} className="space-y-4">
+                  {/* Material Group Subheader */}
+                  <div className="flex items-center gap-2 px-3 py-1 bg-charcoal-900 border-l-4 border-rust-500 rounded-r-lg w-fit">
+                    <span className="text-xs font-black text-white uppercase tracking-wider font-display">{type}</span>
+                    <span className="text-[10px] font-mono text-rust-400">({pendingOfType.length} pending)</span>
                   </div>
 
-                  {/* AI verification note stream */}
-                  <div className={`p-2.5 rounded-xl border text-[10px] flex items-start gap-1.5 leading-normal font-mono ${
-                    log.status === 'flagged' 
-                      ? 'bg-rose-950/20 border-rose-500/30 text-rose-400' 
-                      : log.status === 'verified'
-                        ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-400'
-                        : 'bg-amber-950/20 border-amber-500/30 text-amber-400'
-                  }`}>
-                    {log.status === 'flagged' ? (
-                      <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
-                    ) : log.status === 'verified' ? (
-                      <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                    ) : (
-                      <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    )}
-                    <span>{log.aiNotes}</span>
-                  </div>
-
-                  {/* Footer details + quick action bar */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between border-t border-charcoal-700/60 pt-3 gap-2 text-[9px] font-mono">
-                    <div className="text-charcoal-400 uppercase font-semibold flex items-center gap-1">
-                      <MapPin className="w-3.5 h-3.5 text-rust-500" />
-                      <span>PIN: {log.pincode} • GPS: {log.lat ? `${log.lat.toFixed(3)}, ${log.lng?.toFixed(3)}` : 'N/A'}</span>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {log.status === 'pending' ? (
-                        <>
-                          <button
-                            onClick={() => handleFlag(log.id)}
-                            className="bg-charcoal-800 hover:bg-rose-900 border border-charcoal-700 hover:border-rose-600 px-2.5 py-1.5 rounded font-bold uppercase transition-all text-charcoal-300 hover:text-white cursor-pointer"
-                          >
-                            Flag Discrepancy
-                          </button>
-                          <button
-                            onClick={() => handleApprove(log.id)}
-                            className="bg-rust-500 hover:bg-rust-400 text-white border border-rust-500 px-3 py-1.5 rounded font-bold uppercase transition-all cursor-pointer shadow"
-                          >
-                            Scale Verify (Approve)
-                          </button>
-                        </>
-                      ) : (
-                        <div className="flex items-center gap-1.5">
-                          <span className={`px-2 py-0.5 rounded font-bold uppercase ${
-                            log.status === 'verified' ? 'bg-emerald-950 text-emerald-400' : 'bg-rose-950 text-rose-400'
-                          }`}>
-                            {log.status}
-                          </span>
-                          <span className="px-2 py-0.5 rounded bg-charcoal-950 text-charcoal-400 font-bold">
-                            {log.paid ? 'PAID OUT' : 'HOLD'}
-                          </span>
+                  {/* Cards Grid */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {pendingOfType.map(log => (
+                      <div 
+                        key={log.id} 
+                        className="bg-charcoal-900 border border-charcoal-700/80 rounded-2xl p-4 flex flex-col justify-between space-y-4"
+                      >
+                        <div className="flex gap-3 items-start">
+                          <img 
+                            src={log.photoDataUrl} 
+                            alt={type} 
+                            className="w-16 h-16 object-cover rounded-xl border border-charcoal-700 shrink-0 bg-charcoal-800" 
+                          />
+                          <div className="min-w-0 flex-grow">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-mono text-rust-500 font-bold">LOG #{log.id.substring(4, 9)}</span>
+                              <span className="text-[8px] font-mono text-charcoal-400">{new Date(log.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</span>
+                            </div>
+                            <p className="text-base font-black text-white mt-0.5">{log.weightKg} KG</p>
+                            <p className="text-[10px] text-charcoal-400 truncate mt-1">"{log.note || 'No notes attached'}"</p>
+                          </div>
                         </div>
-                      )}
-                    </div>
-                  </div>
 
+                        {/* Speech note warning/AI notes */}
+                        <div className="bg-charcoal-800/60 border border-charcoal-700/60 rounded-xl p-2.5 text-[10px] font-mono flex items-start gap-1.5 text-amber-400 leading-snug">
+                          <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                          <span>{log.aiNotes || 'Awaiting manual scale validation check'}</span>
+                        </div>
+
+                        {/* Action buttons or rejection reasons */}
+                        <div className="border-t border-charcoal-700/40 pt-3 flex flex-col gap-2">
+                          {rejectingId === log.id ? (
+                            <div className="space-y-2">
+                              <p className="text-[9px] font-mono text-rose-400 uppercase font-bold tracking-wider">Select Rejection Reason:</p>
+                              <div className="grid grid-cols-3 gap-1.5">
+                                {REJECTION_REASONS.map(reason => (
+                                  <button
+                                    key={reason.text}
+                                    onClick={() => handleReject(log.id, reason.text)}
+                                    className="bg-rose-950/20 hover:bg-rose-900 border border-rose-500/30 hover:border-rose-500 py-1.5 px-1 rounded-lg text-[9px] text-white font-bold transition-all cursor-pointer flex flex-col items-center justify-center gap-1 text-center"
+                                  >
+                                    <span>{reason.icon}</span>
+                                    <span className="truncate w-full">{reason.text}</span>
+                                  </button>
+                                ))}
+                              </div>
+                              <button 
+                                onClick={() => setRejectingId(null)}
+                                className="w-full text-center text-[9px] font-mono uppercase font-bold text-charcoal-400 hover:text-white pt-1"
+                              >
+                                Cancel Rejection
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-1.5 text-[9px] font-mono text-charcoal-400">
+                                <MapPin className="w-3.5 h-3.5 text-rust-500 shrink-0" />
+                                <span className="truncate">GPS Captured</span>
+                              </div>
+                              
+                              <div className="flex items-center gap-2">
+                                {/* REJECT BUTTON: Icon Only */}
+                                <button
+                                  onClick={() => setRejectingId(log.id)}
+                                  className="w-10 h-10 rounded-full bg-rose-950/30 border border-rose-500/40 text-rose-400 hover:bg-rose-500 hover:text-white transition-all flex items-center justify-center cursor-pointer shadow-md"
+                                  title="Reject Submission"
+                                >
+                                  <X className="w-5 h-5 stroke-[2.5]" />
+                                </button>
+
+                                {/* APPROVE BUTTON: Icon Only */}
+                                <button
+                                  onClick={() => handleApprove(log.id)}
+                                  className="w-12 h-12 rounded-full bg-emerald-950/40 border-2 border-emerald-500 text-emerald-400 hover:bg-emerald-500 hover:text-white transition-all flex items-center justify-center cursor-pointer shadow-lg"
+                                  title="Approve Weight & Pay"
+                                >
+                                  <Check className="w-6 h-6 stroke-[3]" />
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
+      </div>
 
+      {/* 3. BATCH COMPILATION INTERFACE BY WASTE TYPE */}
+      <div className="bg-charcoal-800 border-2 border-charcoal-700 rounded-3xl p-6 space-y-6">
+        <div className="border-b border-charcoal-700/60 pb-4">
+          <h3 className="font-display font-extrabold text-white uppercase tracking-wider text-base flex items-center gap-2">
+            <FolderPlus className="w-5 h-5 text-rust-500" />
+            Compile EPR Compliance Batches
+          </h3>
+          <p className="text-xs text-charcoal-400 mt-0.5">Select verified material items of the same type to package them into closed compliance batches.</p>
+        </div>
+
+        {verifiedUnbatchedCollections.length === 0 ? (
+          <div className="text-center py-12 space-y-3 bg-charcoal-900/30 border border-charcoal-700/50 rounded-2xl">
+            <div className="w-12 h-12 bg-charcoal-900 border border-charcoal-700 rounded-xl flex items-center justify-center mx-auto text-charcoal-600">
+              <Package className="w-6 h-6" />
+            </div>
+            <p className="text-xs font-mono text-charcoal-500 uppercase">No unbatched verified collections in hub storage.</p>
+          </div>
+        ) : (
+          <div className="space-y-6">
+            {wasteTypes.map(type => {
+              const unbatchedOfType = verifiedUnbatchedCollections.filter(c => c.wasteType === type);
+              if (unbatchedOfType.length === 0) return null;
+
+              // Calculate selected totals for this specific material type
+              const selectedOfType = unbatchedOfType.filter(c => selectedForBatch.includes(c.id));
+              const selectedCount = selectedOfType.length;
+              const selectedWeight = selectedOfType.reduce((acc, curr) => acc + curr.weightKg, 0);
+
+              return (
+                <div key={type} className="bg-charcoal-900 border border-charcoal-700 rounded-2xl p-5 space-y-4">
+                  {/* Material Header */}
+                  <div className="flex items-center justify-between border-b border-charcoal-800 pb-3">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-black text-white uppercase tracking-wider font-display bg-rust-950 border border-rust-500/20 px-2.5 py-1 rounded">{type} Inventory</span>
+                      <span className="text-[10px] font-mono text-charcoal-400">({unbatchedOfType.length} available)</span>
+                    </div>
+                    {selectedCount > 0 && (
+                      <span className="text-[10px] font-mono text-emerald-400 font-bold">
+                        {selectedCount} Selected • {selectedWeight} KG
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Horizontal visual slider of collections */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                    {unbatchedOfType.map(log => {
+                      const isSelected = selectedForBatch.includes(log.id);
+                      return (
+                        <button
+                          key={log.id}
+                          onClick={() => handleToggleSelectForBatch(log.id)}
+                          className={`text-left p-3 rounded-xl border transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                            isSelected 
+                              ? 'bg-rust-950/20 border-rust-500' 
+                              : 'bg-charcoal-800 hover:bg-charcoal-800/80 border-charcoal-700 text-charcoal-300'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`w-4.5 h-4.5 rounded-full border flex items-center justify-center text-[10px] shrink-0 ${
+                              isSelected ? 'bg-rust-500 border-rust-500 text-white font-bold' : 'border-charcoal-500 bg-charcoal-900'
+                            }`}>
+                              {isSelected && '✓'}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-white uppercase">{log.weightKg} KG</p>
+                              <p className="text-[8px] font-mono text-charcoal-400 truncate">ID: {log.id.substring(4, 9)} • PIN: {log.pincode}</p>
+                            </div>
+                          </div>
+                          <span className="text-[8px] font-mono bg-charcoal-900 px-1.5 py-0.5 rounded text-charcoal-500">VERIFIED</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Action row */}
+                  <div className="flex items-center justify-between pt-2">
+                    <p className="text-[10px] font-mono text-charcoal-400">Select entries to create circular audit compliant bundles.</p>
+                    <button
+                      onClick={() => handleCreateBatchForType(type)}
+                      disabled={selectedCount === 0}
+                      className={`font-black font-display text-[10px] uppercase tracking-wider py-2.5 px-4 rounded-xl transition-all flex items-center gap-1.5 cursor-pointer ${
+                        selectedCount === 0 
+                          ? 'bg-charcoal-800 text-charcoal-600 border border-charcoal-700/80 cursor-not-allowed' 
+                          : 'bg-rust-500 hover:bg-rust-400 text-white font-black'
+                      }`}
+                    >
+                      <span>Create {type} Batch</span>
+                      <ArrowUpRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* 4. HISTORIC COMPILED BATCHES HISTORY LEDGER */}
+      <div className="bg-charcoal-800 border-2 border-charcoal-700 rounded-3xl p-6 space-y-4">
+        <h3 className="font-display font-extrabold text-white uppercase tracking-wider text-base">Hub Compilation History</h3>
+        <p className="text-xs text-charcoal-400">Ledger registry of certified circular compliance batches assembled at this node.</p>
+
+        {batches.length === 0 ? (
+          <div className="text-center py-8 text-xs font-mono text-charcoal-500">
+            NO COMPILED BATCHES IN SYSTEM LEDGER YET.
+          </div>
+        ) : (
+          <div className="space-y-3 mt-4">
+            {batches.map(batch => (
+              <div 
+                key={batch.id} 
+                className="bg-charcoal-900 border border-charcoal-700/80 rounded-xl p-3.5 flex items-center justify-between text-xs font-mono"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-8 h-8 rounded bg-charcoal-850 border border-charcoal-700 flex items-center justify-center text-rust-500 font-bold font-display uppercase text-[10px]">
+                    {batch.wasteType.substring(0, 2)}
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <p className="font-bold text-white uppercase">{batch.id}</p>
+                      <span className={`text-[8px] px-1.5 py-0.2 rounded font-bold uppercase ${
+                        batch.status === 'open' ? 'bg-rust-950 text-rust-500 border border-rust-500/20' : 'bg-charcoal-800 text-charcoal-400'
+                      }`}>
+                        {batch.status}
+                      </span>
+                    </div>
+                    <p className="text-[9px] text-charcoal-500 mt-0.5">{batch.collectionIds.length} sub-collections included</p>
+                  </div>
+                </div>
+                <div className="text-right">
+                  <p className="font-bold text-rust-500">{batch.totalWeightKg} KG</p>
+                  <p className="text-[8px] text-charcoal-500">DATE: {new Date(batch.createdAt).toLocaleDateString()}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
     </div>

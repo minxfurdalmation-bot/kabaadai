@@ -30,10 +30,33 @@ export interface KabaadaiCollection {
   lat: number | null;
   lng: number | null;
   timestamp: string;
-  status: 'pending' | 'verified' | 'flagged';
+  status: 'pending' | 'verified' | 'flagged' | 'rejected';
   verifiedByAI: boolean;
   aiNotes: string;
   batchId: string | null;
   payoutAmount: number; // weightKg * 4
   paid: boolean;
 }
+
+export interface KabaadaiBatch {
+  id: string;
+  aggregatorId: string;
+  collectionIds: string[];
+  wasteType: WasteType;
+  totalWeightKg: number;
+  createdAt: string;
+  status: 'open' | 'closed';
+}
+
+export interface KabaadaiCertificate {
+  id: string;
+  brandId: string;
+  batchIds: string[];
+  wasteType: WasteType;
+  tonnageCredited: number; // weightKg / 1000
+  costToBrand: number; // weightKg * 6
+  issuedAt: string;
+  certificateCode: string;
+  filed: boolean;
+}
+

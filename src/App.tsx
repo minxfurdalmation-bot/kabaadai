@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { KabaadaiUser, KabaadaiCollection, EcosystemRole } from './types';
+import { KabaadaiUser, KabaadaiCollection, EcosystemRole, KabaadaiBatch, KabaadaiCertificate, WasteType } from './types';
 import { DEMO_USERS, INITIAL_COLLECTIONS } from './components/DemoData';
 import { RivetedBinIcon } from './components/RivetedBinIcon';
 import { OnboardingWizard } from './components/OnboardingWizard';
@@ -7,6 +7,7 @@ import { LogCollectionTab } from './components/LogCollectionTab';
 import { VerifyAggregateTab } from './components/VerifyAggregateTab';
 import { EPRCertificatesTab } from './components/EPRCertificatesTab';
 import { KabadaiAITab } from './components/KabadaiAITab';
+import { KabaadaiDashboard } from './components/KabaadaiDashboard';
 import { 
   Home, 
   Truck, 
@@ -29,15 +30,18 @@ export default function App() {
   const [isRegistering, setIsRegistering] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'home' | 'collection' | 'verify' | 'certificates' | 'ai'>('home');
   const [collections, setCollections] = useState<KabaadaiCollection[]>([]);
+  const [batches, setBatches] = useState<KabaadaiBatch[]>([]);
+  const [certificates, setCertificates] = useState<KabaadaiCertificate[]>([]);
 
   // Load session & database on mount
   useEffect(() => {
     // 1. Load users list from localStorage. If empty, seed with DEMO_USERS
-    const storedUsersRaw = localStorage.getItem('kabadai_users');
+    const storedUsersRaw = localStorage.getItem('kabaadai_users') || localStorage.getItem('kabadai_users');
     let currentUsersList = DEMO_USERS;
     if (storedUsersRaw) {
       currentUsersList = JSON.parse(storedUsersRaw);
     } else {
+      localStorage.setItem('kabaadai_users', JSON.stringify(DEMO_USERS));
       localStorage.setItem('kabadai_users', JSON.stringify(DEMO_USERS));
     }
 
@@ -50,8 +54,24 @@ export default function App() {
       setCollections(INITIAL_COLLECTIONS);
     }
 
-    // 3. Check active session
-    const storedSessionRaw = localStorage.getItem('kabadai_session');
+    // 3. Load batches from localStorage
+    const storedBatchesRaw = localStorage.getItem('kabaadai_batches');
+    if (storedBatchesRaw) {
+      setBatches(JSON.parse(storedBatchesRaw));
+    } else {
+      setBatches([]);
+    }
+
+    // 4. Load certificates from localStorage
+    const storedCertsRaw = localStorage.getItem('kabaadai_certificates');
+    if (storedCertsRaw) {
+      setCertificates(JSON.parse(storedCertsRaw));
+    } else {
+      setCertificates([]);
+    }
+
+    // 5. Check active session
+    const storedSessionRaw = localStorage.getItem('kabaadai_session') || localStorage.getItem('kabadai_session');
     if (storedSessionRaw) {
       try {
         const session = JSON.parse(storedSessionRaw);
@@ -71,9 +91,19 @@ export default function App() {
     localStorage.setItem('kabaadai_collections', JSON.stringify(newCols));
   };
 
+  const updateBatchesStateAndStorage = (newBatches: KabaadaiBatch[]) => {
+    setBatches(newBatches);
+    localStorage.setItem('kabaadai_batches', JSON.stringify(newBatches));
+  };
+
+  const updateCertificatesStateAndStorage = (newCerts: KabaadaiCertificate[]) => {
+    setCertificates(newCerts);
+    localStorage.setItem('kabaadai_certificates', JSON.stringify(newCerts));
+  };
+
   const handleOnboardingComplete = (newUser: KabaadaiUser) => {
     // Save to users list
-    const storedUsersRaw = localStorage.getItem('kabadai_users');
+    const storedUsersRaw = localStorage.getItem('kabaadai_users') || localStorage.getItem('kabadai_users');
     const list: KabaadaiUser[] = storedUsersRaw ? JSON.parse(storedUsersRaw) : [...DEMO_USERS];
     
     // Check duplicate phone
@@ -83,9 +113,11 @@ export default function App() {
     } else {
       list.push(newUser);
     }
+    localStorage.setItem('kabaadai_users', JSON.stringify(list));
     localStorage.setItem('kabadai_users', JSON.stringify(list));
 
     // Save active session
+    localStorage.setItem('kabaadai_session', JSON.stringify({ userId: newUser.id, role: newUser.role }));
     localStorage.setItem('kabadai_session', JSON.stringify({ userId: newUser.id, role: newUser.role }));
     
     setCurrentUser(newUser);
@@ -94,6 +126,7 @@ export default function App() {
   };
 
   const handleQuickLogin = (user: KabaadaiUser) => {
+    localStorage.setItem('kabaadai_session', JSON.stringify({ userId: user.id, role: user.role }));
     localStorage.setItem('kabadai_session', JSON.stringify({ userId: user.id, role: user.role }));
     setCurrentUser(user);
     setIsRegistering(false);
@@ -102,6 +135,7 @@ export default function App() {
 
   const handleLogout = () => {
     localStorage.removeItem('kabadai_session');
+    localStorage.removeItem('kabaadai_session');
     setCurrentUser(null);
     setIsRegistering(false);
   };
@@ -112,10 +146,10 @@ export default function App() {
     updateCollectionsStateAndStorage(updated);
   };
 
-  // Aggregator verification / approve / flag
+  // Aggregator verification / approve / flag / reject
   const handleUpdateCollectionStatus = (
     id: string, 
-    status: 'verified' | 'flagged', 
+    status: 'verified' | 'flagged' | 'rejected', 
     aiNotes?: string, 
     paid?: boolean
   ) => {
@@ -133,10 +167,26 @@ export default function App() {
     updateCollectionsStateAndStorage(updated);
   };
 
-  // Compile selected verified logs into a brand-retireable EPR batch
-  const handleCompileBatch = (collectionIds: string[]) => {
+  // Compile selected verified logs into a brand-retireable EPR batch (written to kabaadai_batches)
+  const handleCreateBatch = (
+    aggregatorId: string, 
+    collectionIds: string[], 
+    wasteType: WasteType, 
+    totalWeightKg: number
+  ) => {
     const nextBatchId = 'BATCH-' + Math.floor(Math.random() * 90000 + 10000);
-    const updated = collections.map(col => {
+    const newBatch: KabaadaiBatch = {
+      id: nextBatchId,
+      aggregatorId,
+      collectionIds,
+      wasteType,
+      totalWeightKg,
+      createdAt: new Date().toISOString(),
+      status: 'open'
+    };
+
+    // 1. Tag collections with the new batchId
+    const updatedCollections = collections.map(col => {
       if (collectionIds.includes(col.id)) {
         return {
           ...col,
@@ -145,7 +195,64 @@ export default function App() {
       }
       return col;
     });
-    updateCollectionsStateAndStorage(updated);
+    updateCollectionsStateAndStorage(updatedCollections);
+
+    // 2. Append new batch record
+    const updatedBatches = [newBatch, ...batches];
+    updateBatchesStateAndStorage(updatedBatches);
+  };
+
+  // Issue a new digital EPR certificate for a Brand
+  const handleIssueCertificate = (
+    brandId: string, 
+    batchIds: string[], 
+    wasteType: WasteType, 
+    totalWeightKg: number
+  ) => {
+    const nextCertId = 'CERT-' + Math.floor(Math.random() * 90000 + 10000);
+    const certCode = 'CPCB-' + wasteType.substring(0, 3).toUpperCase() + '-' + Math.floor(Math.random() * 900000 + 100000);
+    
+    const newCert: KabaadaiCertificate = {
+      id: nextCertId,
+      brandId,
+      batchIds,
+      wasteType,
+      tonnageCredited: totalWeightKg / 1000, // weight in tonnes
+      costToBrand: totalWeightKg * 6, // Weight Kg * 6
+      issuedAt: new Date().toISOString(),
+      certificateCode: certCode,
+      filed: false
+    };
+
+    // 1. Update the selected batches to status: 'closed'
+    const updatedBatches = batches.map(b => {
+      if (batchIds.includes(b.id)) {
+        return {
+          ...b,
+          status: 'closed' as const
+        };
+      }
+      return b;
+    });
+    updateBatchesStateAndStorage(updatedBatches);
+
+    // 2. Append the new certificate record
+    const updatedCerts = [newCert, ...certificates];
+    updateCertificatesStateAndStorage(updatedCerts);
+  };
+
+  // File certificate with CPCB (sets filed: true)
+  const handleFileCertificate = (certId: string) => {
+    const updatedCerts = certificates.map(c => {
+      if (c.id === certId) {
+        return {
+          ...c,
+          filed: true
+        };
+      }
+      return c;
+    });
+    updateCertificatesStateAndStorage(updatedCerts);
   };
 
   // Quick switch role utility (strictly for ease of auditing/testing in development)
@@ -572,6 +679,16 @@ export default function App() {
 
                     </div>
 
+                    {/* Interactive Brand Copilot, Fraud Flags, and Hotspots Panel */}
+                    <div className="max-w-4xl mx-auto pt-6">
+                      <KabaadaiDashboard 
+                        currentUser={currentUser}
+                        collections={collections}
+                        batches={batches}
+                        certificates={certificates}
+                      />
+                    </div>
+
                   </div>
                 )}
 
@@ -587,8 +704,9 @@ export default function App() {
                   <VerifyAggregateTab 
                     currentUser={currentUser} 
                     collections={collections}
+                    batches={batches}
                     onUpdateCollectionStatus={handleUpdateCollectionStatus}
-                    onCompileBatch={handleCompileBatch}
+                    onCompileBatch={handleCreateBatch}
                   />
                 )}
 
@@ -596,6 +714,10 @@ export default function App() {
                   <EPRCertificatesTab 
                     currentUser={currentUser} 
                     collections={collections}
+                    batches={batches}
+                    onIssueCertificate={handleIssueCertificate}
+                    certificates={certificates}
+                    onFileCertificate={handleFileCertificate}
                   />
                 )}
 
