@@ -1,0 +1,6 @@
+{
+  "name": "KABAADAI",
+  "description": "A platform connecting brands, waste pickers, and aggregators with AI-verified proof of EPR recycling compliance.",
+  "requestFramePermissions": ["camera", "microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
